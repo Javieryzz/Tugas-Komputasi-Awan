@@ -1,50 +1,80 @@
 import json
 import boto3
-from decimal import Decimal
 
-dynamodb = boto3.resource('dynamodb')
-table = dynamodb.Table('EquipmentLoans')
-
-def decimal_default(obj):
-    if isinstance(obj, Decimal):
-        return int(obj) if obj % 1 == 0 else float(obj)
-    raise TypeError
+s3 = boto3.client('s3')
+BUCKET_NAME = 'equipment-loans-javier-2026'
 
 def lambda_handler(event, context):
-    method = event.get('requestContext', {}).get('http', {}).get('method', 'GET')
-    path_params = event.get('pathParameters') or {}
+    http_ctx = event.get('requestContext', {}).get('http', {})
+    method = http_ctx.get('method', 'GET')
+    
+    # Ambil rawPath (misal: /loans/LN-001)
+    raw_path = event.get('rawPath', '').strip('/')
+    path_parts = raw_path.split('/') if raw_path else []
+    
+    # Ambil loanId baik dari URL (/loans/LN-001) maupun query/body
+    loan_id = path_parts[1] if len(path_parts) > 1 else None
     
     try:
-        # GET /loans
+        # GET /loans -> Ambil semua catatan
         if method == 'GET':
-            res = table.scan()
-            return response(200, res.get('Items', []))
+            response_s3 = s3.list_objects_v2(Bucket=BUCKET_NAME, Prefix='loans/')
+            items = []
+            if 'Contents' in response_s3:
+                for obj in response_s3['Contents']:
+                    if obj['Key'].endswith('.json'):
+                        file_obj = s3.get_object(Bucket=BUCKET_NAME, Key=obj['Key'])
+                        content = json.loads(file_obj['Body'].read().decode('utf-8'))
+                        items.append(content)
+            return response(200, items)
             
-        # POST /loans
+        # POST /loans -> Tambah catatan baru
         elif method == 'POST':
             body = json.loads(event.get('body', '{}'))
-            table.put_item(Item=body)
+            target_id = body.get('loanId')
+            if not target_id:
+                return response(400, {'error': 'loanId is required in body'})
+                
+            key = f"loans/{target_id}.json"
+            s3.put_object(
+                Bucket=BUCKET_NAME,
+                Key=key,
+                Body=json.dumps(body),
+                ContentType='application/json'
+            )
             return response(201, {'message': 'Loan recorded successfully', 'data': body})
             
-        # PUT /loans/{loanId}
+        # PUT /loans/{loanId} -> Update status peminjaman
         elif method == 'PUT':
-            loan_id = path_params.get('loanId')
             body = json.loads(event.get('body', '{}'))
-            table.update_item(
-                Key={'loanId': loan_id},
-                UpdateExpression="SET #s = :status",
-                ExpressionAttributeNames={'#s': 'status'},
-                ExpressionAttributeValues={':status': body.get('status', 'RETURNED')}
+            target_id = loan_id or body.get('loanId')
+            if not target_id:
+                return response(400, {'error': 'loanId is required'})
+                
+            key = f"loans/{target_id}.json"
+            file_obj = s3.get_object(Bucket=BUCKET_NAME, Key=key)
+            existing_data = json.loads(file_obj['Body'].read().decode('utf-8'))
+            existing_data['status'] = body.get('status', 'RETURNED')
+            
+            s3.put_object(
+                Bucket=BUCKET_NAME,
+                Key=key,
+                Body=json.dumps(existing_data),
+                ContentType='application/json'
             )
-            return response(200, {'message': f'Loan {loan_id} updated successfully'})
+            return response(200, {'message': f'Loan {target_id} updated successfully', 'data': existing_data})
             
-        # DELETE /loans/{loanId}
+        # DELETE /loans/{loanId} -> Hapus catatan
         elif method == 'DELETE':
-            loan_id = path_params.get('loanId')
-            table.delete_item(Key={'loanId': loan_id})
-            return response(200, {'message': f'Loan {loan_id} deleted successfully'})
+            target_id = loan_id
+            if not target_id:
+                return response(400, {'error': 'loanId is required in path'})
+                
+            key = f"loans/{target_id}.json"
+            s3.delete_object(Bucket=BUCKET_NAME, Key=key)
+            return response(200, {'message': f'Loan {target_id} deleted successfully'})
             
-        return response(400, {'error': 'Unsupported HTTP method'})
+        return response(400, {'error': f'Unsupported HTTP method: {method}'})
     except Exception as e:
         return response(500, {'error': str(e)})
 
@@ -52,5 +82,5 @@ def response(status_code, body):
     return {
         'statusCode': status_code,
         'headers': {'Content-Type': 'application/json'},
-        'body': json.dumps(body, default=decimal_default)
+        'body': json.dumps(body)
     }
